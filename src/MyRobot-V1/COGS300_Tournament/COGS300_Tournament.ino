@@ -1,273 +1,152 @@
-/*
- * COGS 300 - Tournament Robot
- * Labs 5, 7, and 8
- *
- * Main Tournament Controller
- *
- * Navigation systems:
- * - Lab 7: Line Following
- * - Lab 5: Wall Following
- * - Lab 8: Object Detection
- *
- * All .ino tabs are compiled and uploaded
- * together as ONE Arduino sketch.
- *
- * Automatic tournament transitions will
- * be implemented in a future update.
+/* COGS 300 - Tournament controller: automatic, one-way transitions.
+ * Keep all six tabs in the same Arduino sketch.
  */
-
-// ==========================================
-// TOURNAMENT STAGES
-// ==========================================
-
-enum TournamentStage {
-  LINE_FOLLOWING,
-  WALL_FOLLOWING,
-  OBJECT_DETECTION,
-  FINISHED
-};
-
-// ==========================================
-// CURRENT TOURNAMENT STAGE
-// ==========================================
-
-// Manually select which navigation system
-// to test.
-//
-// Available options:
-// LINE_FOLLOWING
-// WALL_FOLLOWING
-// OBJECT_DETECTION
-// FINISHED
-//
-// Once automatic transitions are implemented,
-// this variable will change during navigation.
-
-TournamentStage currentStage = OBJECT_DETECTION;
-
-// Track the previously initialized stage.
-//
-// This ensures that initialization functions
-// only run when entering a new stage.
-
+enum TournamentStage { LINE_FOLLOWING, WALL_FOLLOWING, OBJECT_DETECTION, FINISHED };
+TournamentStage currentStage = LINE_FOLLOWING;
 TournamentStage previousStage = FINISHED;
 
-// ==========================================
-// STAGE INITIALIZATION
-// ==========================================
+// Line exit confirmation. A nearby front wall must accompany sustained line loss.
+const float mazeEntranceDistance = 20.0;
+const unsigned long lineExitConfirmationTime = 500;
+const unsigned long lineExitPingInterval = 70;
+const int lineExitMinimumReadings = 3;
+extern bool leftOnLine, centerOnLine, rightOnLine;
+extern const int frontTrigPin, frontEchoPin;
+bool tournamentLineSeen = false;
+bool lineExitPending = false;
+// Shared functions implemented in the other Arduino tabs.
+void setMotors(int leftSpeed, int rightSpeed);
+void readIRSensors();
+void initializeMotors();
+void initializeSensors();
+void centerFrontServo();
+float measureDistance(int trigPin, int echoPin);
+void updateLineFollowing();
+void printLineSensorReadings();
+void initializeWallFollowing();
+void runWallFollowingCycle();
+bool mazeExitConfirmed();
+void initializeObjectDetection();
+void updateObjectDetection();
+bool objectDetectionComplete();
+unsigned long lineExitStart = 0, lineExitLastPing = 0;
+int lineExitReadings = 0;
 
-/*
- * Initializes the navigation system associated
- * with the currently selected stage.
- *
- * Called once when the stage changes.
- */
+void resetLineExit() {
+  lineExitPending = false;
+  lineExitReadings = 0;
+  lineExitLastPing = millis() - lineExitPingInterval;
+}
 
 void initializeTournamentStage() {
-
-  // Stop the motors before entering a stage.
   setMotors(0, 0);
-
   switch (currentStage) {
-
-    // ======================================
-    // LINE FOLLOWING
-    // ======================================
-
     case LINE_FOLLOWING:
-
-      Serial.println("Stage: LINE FOLLOWING");
-
-      // Existing Lab 7 controller requires
-      // no additional initialization.
+      Serial.println(F("Stage: LINE FOLLOWING"));
+      tournamentLineSeen = false;
+      resetLineExit();
+      // Front sensor must face forward for the entrance check.
+      centerFrontServo();
       break;
-
-    // ======================================
-    // WALL FOLLOWING
-    // ======================================
-
     case WALL_FOLLOWING:
-
-      Serial.println("Stage: WALL FOLLOWING");
-
-      // Existing Lab 5 controller maintains
-      // its own wall-navigation state.
+      Serial.println(F("Stage: WALL FOLLOWING"));
+      centerFrontServo();
+      initializeWallFollowing();
       break;
-
-    // ======================================
-    // OBJECT DETECTION
-    // ======================================
-
     case OBJECT_DETECTION:
-
-      Serial.println("Stage: OBJECT DETECTION");
-
-      // Initialize the Lab 8 scan and
-      // reset its target-detection variables.
+      Serial.println(F("Stage: OBJECT DETECTION"));
       initializeObjectDetection();
       break;
-
-    // ======================================
-    // TOURNAMENT FINISHED
-    // ======================================
-
     case FINISHED:
-
-      Serial.println("Stage: FINISHED");
-
-      setMotors(0, 0);
+      Serial.println(F("Stage: FINISHED"));
       break;
   }
-
-  // Remember which stage was initialized.
   previousStage = currentStage;
 }
 
-// ==========================================
-// CHANGE TOURNAMENT STAGE
-// ==========================================
-
-/*
- * Safely switches between navigation stages.
- *
- * This function will eventually be called
- * by our automatic transition logic.
- *
- * Example:
- * changeTournamentStage(WALL_FOLLOWING);
- */
-
 void changeTournamentStage(TournamentStage newStage) {
-
-  // Do nothing if already in this stage.
-  if (currentStage == newStage) {
-    return;
-  }
-
-  // Stop before changing navigation modes.
+  if (currentStage == newStage) return;
   setMotors(0, 0);
-
-  // Update the active stage.
   currentStage = newStage;
-
-  // Initialize the new navigation system.
   initializeTournamentStage();
 }
 
-// ==========================================
-// ARDUINO SETUP
-// ==========================================
+// Return true while holding still to verify a possible entrance, or after switching.
+// Otherwise let the original line controller recover normally.
+bool checkLineExit() {
+  readIRSensors();
+  if (leftOnLine || centerOnLine || rightOnLine) {
+    tournamentLineSeen = true;
+    resetLineExit();
+    return false;
+  }
+  if (!tournamentLineSeen) return false;
+  if (millis() - lineExitLastPing >= lineExitPingInterval) {
+    lineExitLastPing = millis();
+    float distance = measureDistance(frontTrigPin, frontEchoPin);
+    readIRSensors();
+    if (leftOnLine || centerOnLine || rightOnLine) {
+      resetLineExit();
+      return false;
+    }
+    if (distance > 0 && distance <= mazeEntranceDistance) {
+      if (!lineExitPending) {
+        lineExitPending = true;
+        lineExitStart = millis();
+        Serial.println(F("Possible maze entrance: confirming"));
+      }
+      ++lineExitReadings;
+      setMotors(0, 0);
+      if (millis() - lineExitStart >= lineExitConfirmationTime &&
+          lineExitReadings >= lineExitMinimumReadings) {
+        Serial.println(F("Maze entrance confirmed"));
+        changeTournamentStage(WALL_FOLLOWING);
+        return true;
+      }
+    } else {
+      resetLineExit();
+      // Keep the ping spacing even after a failed confirmation.
+      lineExitLastPing = millis();
+    }
+  }
+  if (lineExitPending) setMotors(0, 0);
+  return lineExitPending;
+}
 
 void setup() {
-
-  // Initialize shared motor hardware.
   initializeMotors();
-
-  // Initialize ultrasonic and IR sensors.
   initializeSensors();
-
-  // Start Serial Monitor.
   Serial.begin(9600);
-
-  // Ensure robot starts stationary.
   setMotors(0, 0);
-
-  Serial.println("==========================");
-  Serial.println("COGS 300 TOURNAMENT ROBOT");
-  Serial.println("==========================");
-
-  Serial.println("Initializing navigation...");
-
-  // Initialize the selected starting stage.
+  Serial.println(F("COGS 300 TOURNAMENT ROBOT"));
   initializeTournamentStage();
-
-  Serial.println("Robot ready!");
 }
 
-// ==========================================
-// MAIN TOURNAMENT LOOP
-// ==========================================
-
 void loop() {
-
-  // Initialize the controller if the stage
-  // was changed directly elsewhere.
-  if (currentStage != previousStage) {
-    initializeTournamentStage();
-  }
-
-  // Run the appropriate navigation system.
+  if (currentStage != previousStage) initializeTournamentStage();
   switch (currentStage) {
-
-    // ======================================
-    // LAB 7: LINE FOLLOWING
-    // ======================================
-
     case LINE_FOLLOWING: {
-
-      // Execute existing line-following logic.
+      if (checkLineExit()) break;
       updateLineFollowing();
-
-      // Print IR sensor information
-      // every 200 milliseconds.
       static unsigned long lastLinePrintTime = 0;
-
       if (millis() - lastLinePrintTime >= 200) {
-
         printLineSensorReadings();
-
         lastLinePrintTime = millis();
       }
-
-      // Preserve Lab 7's polling delay.
       delay(10);
-
       break;
     }
-
-    // ======================================
-    // LAB 5: WALL FOLLOWING
-    // ======================================
-
     case WALL_FOLLOWING:
-
-      // Execute the existing wall-following
-      // cycle, including inside and outside
-      // corner navigation.
       runWallFollowingCycle();
-
+      if (mazeExitConfirmed()) changeTournamentStage(OBJECT_DETECTION);
       break;
-
-    // ======================================
-    // LAB 8: OBJECT DETECTION
-    // ======================================
-
     case OBJECT_DETECTION:
-
-      // Execute the object-detection
-      // state machine.
-      //
-      // SCANNING
-      // TURN_TO_OBJECT
-      // APPROACHING_OBJECT
-      // OBJECT_REACHED
-
       updateObjectDetection();
-
-      // Small polling delay.
+      if (objectDetectionComplete()) changeTournamentStage(FINISHED);
       delay(10);
-
       break;
-
-    // ======================================
-    // TOURNAMENT FINISHED
-    // ======================================
-
     case FINISHED:
-
-      // Stop all movement.
       setMotors(0, 0);
-
       break;
   }
 }

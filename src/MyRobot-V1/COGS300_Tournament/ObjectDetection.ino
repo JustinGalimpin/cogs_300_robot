@@ -1,3 +1,8 @@
+#include <math.h>
+#include <Servo.h>
+#if defined(ARDUINO_AVR_UNO)
+#error Classic Uno R3: Servo.h conflicts with motor PWM pin 9.
+#endif
 /*
  * COGS 300 - Lab 08
  * ObjectDetection.ino
@@ -6,9 +11,9 @@
  *
  * Features:
  * - Servo-based ultrasonic scanning
- * - No Servo.h library required
+ * - Servo.h library controls servo pulses
  * - Scan from 30 to 150 degrees
- * - Measurements every 10 degrees
+ * - Measurements every 15 degrees
  * - Group readings into candidate objects
  * - Select largest estimated object in current sweep
  * - Rotate chassis toward selected target
@@ -26,8 +31,7 @@
  * - Motors.ino
  * - Sensors.ino
  *
- * Servo movement is only activated during
- * the object-detection stage.
+ * Sweeping is only activated during the object-detection stage.
  */
 
 // ==========================================
@@ -44,6 +48,10 @@
  * Their definitions in Sensors.ino must
  * have external linkage.
  */
+
+void setMotors(int leftSpeed, int rightSpeed);
+void readIRSensors();
+float measureDistance(int trigPin, int echoPin);
 
 extern bool leftOnLine, centerOnLine, rightOnLine;
 extern const int servoCenterAngle;
@@ -85,10 +93,10 @@ const int objectReverseSpeed = 130;
 const float objectMinDistance = 4.0;
 
 // Maximum distance considered for detection.
-const float objectMaxDistance = 250.0;
+const float objectMaxDistance = 240.0;
 
 // Stop when an object is this close.
-const float objectStopDistance = 0.5;
+const float objectStopDistance = 5.0; // Reliable close-range test threshold.
 const float objectNearDistance = 25.0;
 const float objectExploreClearance = 35.0;
 const float objectUnexpectedDrop = 12.0;
@@ -96,7 +104,7 @@ const float objectUnexpectedDrop = 12.0;
 
 // Maximum difference between consecutive
 // readings grouped into the same object.
-const float objectGroupingTolerance = 10.0;
+const float objectGroupingTolerance = 8.0;
 
 // Allowed difference between the original
 // target distance and verification distance.
@@ -109,13 +117,29 @@ const float objectVerifyTolerance = 12.0;
 // Local scan settings: no changes needed in Sensors.ino.
 const int objectScanMinAngle = 30;
 const int objectScanMaxAngle = 150;
-const int objectScanStep = 15;
+const int objectScanStep = 10;
 const int objectScanCount = (objectScanMaxAngle - objectScanMinAngle) / objectScanStep + 1;
 const unsigned long objectPingGap = 60;
 const int objectBeamAllowance = 0; // Calibrate using known objects.
 
 // Time allowed for servo positioning.
 const unsigned long objectServoSettleTime = 100;
+
+// Private servo controller: never attach during line or wall following.
+// Match the original Sensors.ino wiring and pulse calibration.
+Servo objectFrontServo;
+extern int currentServoAngle;
+
+void objectHoldServoPosition(int angle, unsigned long durationMs) {
+  currentServoAngle = constrain(angle, objectScanMinAngle, objectScanMaxAngle);
+  objectFrontServo.write(currentServoAngle);
+  delay(durationMs);
+}
+
+void objectCenterServo() {
+  objectHoldServoPosition(servoCenterAngle, 400);
+}
+
 
 // ==========================================
 // ROTATION CONFIGURATION
@@ -219,7 +243,7 @@ int objectDefaultEscapeDirection = 1;
 int objectSearchRotations = 0;
 bool objectExploring = false;
 unsigned long objectStepDuration = 0;
-unsigned long objectLastServoRefresh = 0;
+
 
 // ==========================================
 // HELPER: VALID DISTANCE
@@ -257,14 +281,14 @@ bool objectBoundaryDetected() {
 }
 
 // Take three readings at ONE angle. A majority must be valid.
-// Keep the servo energized between pings without Servo.h.
+// Servo.h maintains position between pings.
 float objectMedianAtAngle(int angle) {
   float values[3];
   int count = 0;
   for (int i = 0; i < 3; i++) {
     float d = measureDistance(frontTrigPin, frontEchoPin);
     if (d > 0) values[count++] = d;
-    holdServoPosition(angle, objectPingGap);
+    objectHoldServoPosition(angle, objectPingGap);
   }
   if (count < 2) return -1;
   for (int i = 0; i < count; i++)
@@ -320,6 +344,10 @@ void initializeObjectDetection() {
 
   // Ensure robot begins stationary.
   setMotors(0, 0);
+
+  // Take ownership of A5 only when stage 3 begins.
+  objectFrontServo.attach(A5, 1000, 2000);
+  objectCenterServo();
 
   Serial.println("=========================");
   Serial.println("OBJECT DETECTION INITIALIZED");
@@ -555,7 +583,7 @@ void scanForObjects() {
       Serial.println("Rotating chassis to search...");
 
       // Center sensor before rotating.
-      centerFrontServo();
+      objectCenterServo();
 
       // After a full approximate search rotation, explore only if
       // the centered sensor confirms a clear path. No echo is not clearance.
@@ -593,7 +621,7 @@ void scanForObjects() {
 
     // Center the sensor before
     // rotating the chassis.
-    centerFrontServo();
+    objectCenterServo();
 
     // Calculate difference between
     // target direction and straight ahead.
@@ -648,7 +676,7 @@ void scanForObjects() {
     objectScanIndex * objectScanStep;
 
   // Move servo and allow it to settle.
-  holdServoPosition(
+  objectHoldServoPosition(
     scanAngle,
     objectScanIndex == 0 ? 300 : objectServoSettleTime
   );
@@ -757,7 +785,7 @@ void verifyObjectTarget() {
   setMotors(0, 0);
   if (objectBoundaryDetected()) { startBoundaryAvoidance(); return; }
   if (millis() - objectStateStartTime < 250) return;
-  centerFrontServo();
+  objectCenterServo();
   float distance = objectMedianAtAngle(servoCenterAngle);
   if (objectBoundaryDetected()) { startBoundaryAvoidance(); return; }
   Serial.print("Verification distance: "); Serial.println(distance);
@@ -814,11 +842,6 @@ void approachObject() {
     }
     objectPreviousDistance = distance;
     Serial.print("Forward step | Distance: "); Serial.println(distance);
-  }
-  // Refresh the manual servo without using Timer1. One pulse blocks ~20 ms.
-  if (millis() - objectLastServoRefresh >= 20) {
-    objectLastServoRefresh = millis();
-    sendServoPulse(servoCenterAngle);
   }
   if (objectBoundaryDetected()) { startBoundaryAvoidance(); return; }
   if (millis() - objectApproachStartTime >= objectStepDuration) {
@@ -980,5 +1003,7 @@ void updateObjectDetection() {
 
 // Expose completion without sharing the private ObjectState enum.
 bool objectDetectionComplete() {
-  return objectState == OBJECT_REACHED;
+  if (objectState != OBJECT_REACHED) return false;
+  if (objectFrontServo.attached()) objectFrontServo.detach();
+  return true;
 }

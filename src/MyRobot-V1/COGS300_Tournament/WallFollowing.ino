@@ -2,7 +2,7 @@
  * Reactive left-wall following. No route counting; short stuck recovery.
  * Front obstacle takes priority; otherwise follow or seek the left wall.
  */
-const float targetWallDistance = 11.5;
+const float targetWallDistance = 11.0;
 const float distanceTolerance = 1.0;
 const float Kp = 3.0;
 const int maxCorrection = 25;
@@ -13,12 +13,12 @@ const int wallBaseSpeed = 65;
 const int wallMinimumDriveSpeed = 60;
 // const float frontStopDistance = 15.0;
 // const float frontStopDistance = 20.0;
-const float frontStopDistance = 12.0;
-const float frontClearDistance = 20.0;
+const float frontStopDistance = 10.0;
+const float frontClearDistance = 15.0;
 const float frontEmergencyDistance = 5.0;
 // const int wallTurnSpeed = 85;
 const int wallTurnSpeed = 85;
-const int requiredFrontBlockedReadings = 2;
+const int requiredFrontBlockedReadings = 3;
 const int requiredClearReadings = 2;
 // Time from first missing left echo before confirming an outside turn.
 const unsigned long wallLostConfirmationTime = 30;
@@ -26,30 +26,30 @@ bool wallLostPending = false;
 unsigned long wallLostStart = 0;
 const int requiredReacquireReadings = 2;
 // const int outsideLeftSpeed = 55, outsideRightSpeed = 80;
-const int outsideLeftSpeed = 55, outsideRightSpeed = 85;
-const unsigned long wallSensorInterval = 60, wallSonarGap = 20;
+const int outsideLeftSpeed = 55, outsideRightSpeed = 90;
+const unsigned long wallSensorInterval = 60, wallSonarGap = 30;
 const unsigned long wallEntranceTurnTime = 800, wallEntranceSettleTime = 100;
 const int wallEntranceTurnSpeed = 85;
 // Entrance-only clearance preparation (before the initial right turn).
 const float wallEntranceClearance = 35.0;
 const int wallEntranceReverseSpeed = 90;
 const unsigned long wallEntranceReverseStep = 100;
-const unsigned long wallEntranceReverseLimit = 1000;
+const unsigned long wallEntranceReverseLimit = 800;
 const int wallReverseSpeed = 120;
-const unsigned long wallReverseDuration = 450;
+const unsigned long wallReverseDuration = 400;
 // Detect nearly unchanged nearby sonar readings while motors are commanded.
-const unsigned long wallStuckTime = 1500;
+const unsigned long wallStuckTime = 1000;
 const float wallStuckTolerance = 2.5;
 // Persistent close clearance or prolonged turning also triggers recovery.
 const float wallStuckSideRange = 7.0;
-const unsigned long wallCloseStuckTime = 1800;
-const unsigned long wallSearchStuckTime = 3500;
+const unsigned long wallCloseStuckTime = 1500;
+const unsigned long wallSearchStuckTime = 3000;
 bool wallCloseTracking = false, wallSearchTracking = false;
 unsigned long wallCloseStart = 0, wallSearchStart = 0;
 const float wallStuckFrontRange = 35.0;
 const int wallRecoveryTurnSpeed = 85;
 const unsigned long wallRecoveryTurnTime = 180;
-const unsigned long wallRecoveryTurnIncrement = 80;
+const unsigned long wallRecoveryTurnIncrement = 60;
 const unsigned long wallRecoveryTurnMaximum = 500;
 const unsigned long wallRecoveryResetTime = 5000;
 unsigned long wallNextRecoveryTurn = wallRecoveryTurnTime;
