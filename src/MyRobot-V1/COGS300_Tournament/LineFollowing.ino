@@ -41,7 +41,7 @@ const int lineSlightSlowSpeed = 80;
 // Rotation speed during line recovery.
 // Preserved from our previous implementation.
 // 75
-const int lineSearchSpeed = 75;
+const int lineSearchSpeed = 80;
 
 // ==========================================
 // LINE RECOVERY CONFIGURATION
@@ -282,4 +282,3 @@ void printLineSensorReadings() {
   Serial.print(" | Line lost: ");
   Serial.println(lineLost);
 }
-
