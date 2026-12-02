@@ -44,6 +44,25 @@ WallRecovery wallRecovery = RECOVERY_NONE;
 unsigned long wallRecoveryStart = 0;
 bool wallRecoveryLimited = false;
 
+// Backup watchdog: only intervene when nearby readings stop changing.
+const unsigned long wallStallTime = 1500;
+const float wallStallTolerance = 1.5;
+const float wallStallFrontRange = 25.0;
+const float wallStallLeftRange = 8.0;
+const int wallBackupSpeed = 100;
+const unsigned long wallBackupTime = 300;
+const int wallBackupTurnSpeed = 85;
+const unsigned long wallBackupTurnTime = 100;
+const unsigned long wallBackupTurnIncrement = 60;
+const int wallBackupMaxAttempts = 3;
+const unsigned long wallBackupResetTime = 4000;
+bool wallStallTracking = false, wallBackupLocked = false;
+unsigned long wallStallStart = 0, wallBackupStart = 0, wallProgressStart = 0;
+float wallStallFront = -1, wallStallLeft = -1;
+int wallBackupPhase = 0, wallBackupAttempts = 0;
+bool wallProgressTracking = false;
+
+
 // ==========================================
 // TOURNAMENT MAZE EXIT DETECTION
 // ==========================================
@@ -173,6 +192,8 @@ void initializeWallFollowing() {
   wallRecovery = RECOVERY_NONE;
   wallPreviousFront = wallPreviousLeft = -1;
   wallRecoveryLimited = false;
+  wallStallTracking = wallBackupLocked = wallProgressTracking = false;
+  wallBackupPhase = wallBackupAttempts = 0;
   resetMazeExitWindow();
   setMotors(0,0);
   // Check clearance while stationary. Reverse in short bursts only if needed.
@@ -284,13 +305,75 @@ void updateWallNavigation() {
   }
 }
 
+// Compare readings to an anchor, not just the immediately previous sample.
+// A stable side distance alone during straight travel is not a stall.
+bool wallStallDetected() {
+  bool near = (frontDistance >= 0 && frontDistance <= wallStallFrontRange) ||
+              (leftDistance >= 0 && leftDistance <= wallStallLeftRange);
+  bool changed = (frontDistance >= 0) != (wallStallFront >= 0) ||
+                 (leftDistance >= 0) != (wallStallLeft >= 0) ||
+                 (frontDistance >= 0 && abs(frontDistance-wallStallFront)>wallStallTolerance) ||
+                 (leftDistance >= 0 && abs(leftDistance-wallStallLeft)>wallStallTolerance);
+  if (!near) { wallStallTracking = false; return false; }
+  if (!wallStallTracking || changed) {
+    wallStallTracking = true;
+    wallStallStart = millis();
+    wallStallFront = frontDistance;
+    wallStallLeft = leftDistance;
+  }
+  return millis()-wallStallStart >= wallStallTime;
+}
+
+void beginWallBackup() {
+  wallStallTracking = wallProgressTracking = false;
+  wallTurningRight = false;
+  wallReversing = true;
+  wallRecovery = RECOVERY_NONE;
+  wallRecoveryLimited = false;
+  mazeFrontFresh = false;
+  resetMazeExitWindow();
+  if (wallBackupAttempts >= wallBackupMaxAttempts) {
+    wallBackupLocked = true;
+    setMotors(0,0);
+    Serial.println(F("Backup limit reached: reposition robot and reset"));
+    return;
+  }
+  ++wallBackupAttempts;
+  wallBackupPhase = 1;
+  wallBackupStart = millis();
+  setMotors(-wallBackupSpeed,-wallBackupSpeed);
+  Serial.println(F("Stall backup: reversing"));
+}
+
+// Nonblocking, bounded backup; normal navigation resumes after fresh readings.
+bool serviceWallBackup() {
+  if (wallBackupLocked) { setMotors(0,0); return true; }
+  if (wallBackupPhase == 0) return false;
+  unsigned long elapsed = millis()-wallBackupStart;
+  if (wallBackupPhase == 1 && elapsed >= wallBackupTime) {
+    wallBackupPhase = 2;
+    wallBackupStart = millis();
+    setMotors(wallBackupTurnSpeed,-wallBackupTurnSpeed);
+    Serial.println(F("Stall backup: turning right"));
+  } else if (wallBackupPhase == 2 && elapsed >= wallBackupTurnTime +
+             (wallBackupAttempts-1)*wallBackupTurnIncrement) {
+    setMotors(0,0);
+    wallBackupPhase = 0;
+    wallReversing = false;
+    lastSensorTime = millis()-wallSensorInterval;
+    Serial.println(F("Stall backup complete: reassessing"));
+  }
+  return true;
+}
+
 void runWallFollowingCycle() {
+  if (serviceWallBackup()) return;
   // Enforce the blind-motion limit even between sonar updates.
   if (wallReversing && millis() - wallRecoveryStart >= wallRecoveryLimit) {
     setMotors(0, 0);
     wallRecoveryLimited = true;
   }
-  if (serviceMazeExit()) return;
+  if (serviceMazeExit()) { wallStallTracking = wallProgressTracking = false; return; }
   if (millis() - lastSensorTime < wallSensorInterval) return;
   bool wasTurningOrReversing = wallTurningRight || wallReversing;
   wallRawFront = measureDistance(frontTrigPin, frontEchoPin);
@@ -299,7 +382,7 @@ void runWallFollowingCycle() {
     mazeFrontFresh = false;
   unsigned long gap = millis();
   while (millis() - gap < wallSonarGap) {
-    if (serviceMazeExit()) return;
+    if (serviceMazeExit()) { wallStallTracking = wallProgressTracking = false; return; }
     delay(1);
   }
   wallRawLeft = measureDistance(leftTrigPin, leftEchoPin);
@@ -314,8 +397,27 @@ void runWallFollowingCycle() {
       (frontDistance >= 0 && frontDistance <= frontEmergencyDistance) ||
       (leftDistance >= 0 && leftDistance <= leftEmergencyDistance);
   updateMazeExit(wasTurningOrReversing || tooClose);
-  if (!tooClose && serviceMazeExit()) return;
+  if (!tooClose && serviceMazeExit()) {
+    wallStallTracking = wallProgressTracking = false;
+    return;
+  }
   updateWallNavigation();
+  // Existing clearance recovery gets first priority. If it times out,
+  // try the bounded backup instead of waiting indefinitely.
+  if (wallRecoveryLimited || (!wallReversing && wallStallDetected())) {
+    beginWallBackup();
+  } else if (wallReversing) {
+    wallStallTracking = wallProgressTracking = false;
+  } else if (!wallTurningRight && leftDistance > wallStallLeftRange &&
+             leftDistance <= maxWallFollowDistance &&
+             (frontDistance >= wallStallFrontRange || frontDistance < 0)) {
+    // Reset attempts after sustained normal wall following (not odometry).
+    if (!wallProgressTracking) {
+      wallProgressTracking = true;
+      wallProgressStart = millis();
+    }
+    if (millis()-wallProgressStart >= wallBackupResetTime) wallBackupAttempts = 0;
+  } else wallProgressTracking = false;
   Serial.print(F("Front: ")); Serial.print(frontDistance);
   Serial.print(F(" | Left: ")); Serial.println(leftDistance);
   lastSensorTime = millis();

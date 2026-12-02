@@ -13,7 +13,7 @@ void readIRSensors();
 // Normal forward speed.
 // Preserved from our working Lab 7 code.
 // const int lineBaseSpeed = 100;
-const int lineBaseSpeed = 100;
+const int lineBaseSpeed = 110;
 
 // Strong steering correction.
 //
@@ -24,7 +24,7 @@ const int lineBaseSpeed = 100;
 // Increasing the difference between wheel
 // speeds allows the robot to turn more sharply.
 const int lineTurnSpeed = 85;
-const int lineSlowSpeed = 50;
+const int lineSlowSpeed = 55;
 
 // Gentle steering correction.
 //
@@ -41,7 +41,7 @@ const int lineSlightSlowSpeed = 80;
 // Rotation speed during line recovery.
 // Preserved from our previous implementation.
 // 75
-const int lineSearchSpeed = 80;
+const int lineSearchSpeed = 75;
 
 // ==========================================
 // LINE RECOVERY CONFIGURATION
