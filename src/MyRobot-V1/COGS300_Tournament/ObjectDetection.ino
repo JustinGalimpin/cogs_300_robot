@@ -1,4 +1,3 @@
-
 /*
  * COGS 300 - Lab 08
  * ObjectDetection.ino
@@ -86,7 +85,7 @@ const int objectReverseSpeed = 130;
 const float objectMinDistance = 4.0;
 
 // Maximum distance considered for detection.
-const float objectMaxDistance = 240.0;
+const float objectMaxDistance = 250.0;
 
 // Stop when an object is this close.
 const float objectStopDistance = 0.5;
@@ -976,4 +975,10 @@ void updateObjectDetection() {
       setMotors(0, 0);
       break;
   }
+}
+
+
+// Expose completion without sharing the private ObjectState enum.
+bool objectDetectionComplete() {
+  return objectState == OBJECT_REACHED;
 }

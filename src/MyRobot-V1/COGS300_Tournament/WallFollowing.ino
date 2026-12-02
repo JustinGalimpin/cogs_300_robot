@@ -1,282 +1,476 @@
-/* COGS 300 - WallFollowing.ino
- * Reactive left-wall following with adaptive right turns and brief reverse recovery.
- * No left recovery rotation or outside-corner search. Uses existing Sensors and Motors tabs.
+/* COGS 300 Tournament - WallFollowing.ino
+ * Reactive left-wall following. No route counting; short stuck recovery.
+ * Front obstacle takes priority; otherwise follow or seek the left wall.
  */
-const float targetWallDistance = 13.0;
-const float distanceTolerance = 2.5;
-const float Kp = 2;
-const int maxCorrection = 15;
-const float maxWallFollowDistance = 35.0;
-const float wallCautionDistance = 8.0;
-const int wallBaseSpeed = 80;
-const int wallMinForwardSpeed = 75;
-const int wallTurnSpeed = 75;
-const int wallMediumTurnSpeed = 80;
-const int wallMaxTurnSpeed = 85;
-const int wallRecoverySpeed = 100;
-const float frontEmergencyDistance = 5.0;
-const unsigned long wallStuckTurnDuration = 1200;
-const unsigned long wallReverseDuration = 350;
+const float targetWallDistance = 11.5;
+const float distanceTolerance = 1.0;
+const float Kp = 3.0;
+const int maxCorrection = 25;
+const float maxWallFollowDistance = 16.0;
+// wallBaseSpeed = 95
+const int wallBaseSpeed = 65;
+// Minimum positive PWM during normal steering; tune for motor stalling.
+const int wallMinimumDriveSpeed = 60;
+// const float frontStopDistance = 15.0;
+// const float frontStopDistance = 20.0;
 const float frontStopDistance = 12.0;
-const float frontClearDistance = 14.0;
-const float frontSlowDistance = 20.0;
-const unsigned long wallSensorInterval = 60;
-
-// Sensor conditioning and inferred stall detection.
-const unsigned long wallSonarGap = 60;
-const int wallMedianSize = 5;
-const int requiredLostWallReadings = 3;
+const float frontClearDistance = 20.0;
+const float frontEmergencyDistance = 5.0;
+// const int wallTurnSpeed = 85;
+const int wallTurnSpeed = 85;
+const int requiredFrontBlockedReadings = 2;
+const int requiredClearReadings = 2;
+// Time from first missing left echo before confirming an outside turn.
+const unsigned long wallLostConfirmationTime = 30;
+bool wallLostPending = false;
+unsigned long wallLostStart = 0;
 const int requiredReacquireReadings = 2;
-const unsigned long wallFollowStuckDuration = 1000;
-const float wallFrontProgressTolerance = 4.0;
-const float wallLeftProgressTolerance = 2.0;
-const int wallStallCorrection = 10;
-const float wallRecurringFraction = 0.60f;
-float wallFrontSamples[wallMedianSize], wallLeftSamples[wallMedianSize];
-int wallSampleCount = 0, wallSampleIndex = 0;
+// const int outsideLeftSpeed = 55, outsideRightSpeed = 80;
+const int outsideLeftSpeed = 55, outsideRightSpeed = 85;
+const unsigned long wallSensorInterval = 60, wallSonarGap = 20;
+const unsigned long wallEntranceTurnTime = 800, wallEntranceSettleTime = 100;
+const int wallEntranceTurnSpeed = 85;
+// Entrance-only clearance preparation (before the initial right turn).
+const float wallEntranceClearance = 35.0;
+const int wallEntranceReverseSpeed = 90;
+const unsigned long wallEntranceReverseStep = 100;
+const unsigned long wallEntranceReverseLimit = 1000;
+const int wallReverseSpeed = 120;
+const unsigned long wallReverseDuration = 450;
+// Detect nearly unchanged nearby sonar readings while motors are commanded.
+const unsigned long wallStuckTime = 1500;
+const float wallStuckTolerance = 2.5;
+// Persistent close clearance or prolonged turning also triggers recovery.
+const float wallStuckSideRange = 7.0;
+const unsigned long wallCloseStuckTime = 1800;
+const unsigned long wallSearchStuckTime = 3500;
+bool wallCloseTracking = false, wallSearchTracking = false;
+unsigned long wallCloseStart = 0, wallSearchStart = 0;
+const float wallStuckFrontRange = 35.0;
+const int wallRecoveryTurnSpeed = 85;
+const unsigned long wallRecoveryTurnTime = 180;
+const unsigned long wallRecoveryTurnIncrement = 80;
+const unsigned long wallRecoveryTurnMaximum = 500;
+const unsigned long wallRecoveryResetTime = 5000;
+unsigned long wallNextRecoveryTurn = wallRecoveryTurnTime;
+unsigned long wallActiveRecoveryTurn = wallRecoveryTurnTime;
+unsigned long wallRecoveryProgressStart = 0;
+bool wallRecoveryProgressTracking = false;
+const unsigned long wallRecoverySettleTime = 60;
+enum WallLabState { WALL_FOLLOW, WALL_RIGHT, WALL_OUTSIDE_LEFT, WALL_REVERSE,
+                    WALL_RECOVERY_RIGHT, WALL_RECOVERY_SETTLE };
+WallLabState wallState = WALL_FOLLOW;
+bool wallTurningRight = false, wallReversing = false;
 float wallRawFront = -1, wallRawLeft = -1;
-bool wallLeftPresent = false;
-int wallLostCount = 0, wallFoundCount = 0;
-float wallLastPresentLeft = -1;
-bool wallFollowTracking = false;
-unsigned long wallFollowStart = 0;
-float wallAnchorFront = -1, wallAnchorLeft = -1;
-int wallFollowSamples = 0, wallRecurringSamples = 0;
+unsigned long wallStateStart = 0;
+int wallBlockedCount = 0;
+int wallClearCount = 0, wallFoundCount = 0;
+void wallSetState(WallLabState state);
+bool wallMotionCommanded = false, wallStuckTracking = false;
+unsigned long wallStuckStart = 0;
+float wallStuckFront = -1, wallStuckLeft = -1;
 
-bool wallTurningRight = false;
-bool wallReversing = false;
-unsigned long wallTurnStart = 0;
-unsigned long wallReverseStart = 0;
-float wallFilteredLeft = -1;
-float wallCorrection = 0;
-
-void wallResetSteering() {
-  wallFilteredLeft = -1;
-  wallCorrection = 0;
+void wallDrive(int left, int right) {
+  // Reset escalation only after sustained normal forward commands,
+  // not during a turn, pause, or the recovery itself.
+  if (wallState == WALL_FOLLOW && left > 0 && right > 0 &&
+      leftDistance > 0 && leftDistance <= maxWallFollowDistance &&
+      (frontDistance < 0 || frontDistance >= frontClearDistance)) {
+    if (!wallRecoveryProgressTracking) {
+      wallRecoveryProgressTracking = true;
+      wallRecoveryProgressStart = millis();
+    }
+    if (millis()-wallRecoveryProgressStart >= wallRecoveryResetTime &&
+        wallNextRecoveryTurn != wallRecoveryTurnTime) {
+      wallNextRecoveryTurn = wallRecoveryTurnTime;
+      Serial.println(F("Recovery escalation reset"));
+    }
+  } else wallRecoveryProgressTracking = false;
+  wallMotionCommanded = left != 0 || right != 0;
+  if (!wallMotionCommanded) wallStuckTracking = false;
+  setMotors(left, right);
 }
 
-// Treat missing echoes as far readings for median ordering, not as zero.
-float wallMedian(float *samples, int count) {
-  float sorted[wallMedianSize];
-  for (int i = 0; i < count; ++i) sorted[i] = samples[i] < 0 ? 10000.0f : samples[i];
-  for (int i = 1; i < count; ++i) {
-    float v = sorted[i]; int j = i;
-    while (j > 0 && sorted[j-1] > v) { sorted[j] = sorted[j-1]; --j; }
-    sorted[j] = v;
+bool wallStuckDetected() {
+  // A persistent close obstacle matters even if the other sonar has no echo.
+  bool frontClose = frontDistance > 0 && frontDistance <= frontStopDistance;
+  bool sideClose = leftDistance > 0 && leftDistance <= wallStuckSideRange;
+  if (frontClose || sideClose) {
+    if (!wallCloseTracking) { wallCloseTracking = true; wallCloseStart = millis(); }
+    if (millis()-wallCloseStart >= wallCloseStuckTime) {
+      Serial.println(F("Recovery trigger: persistent close obstacle"));
+      return true;
+    }
+  } else wallCloseTracking = false;
+
+  // Bound prolonged corner searches, including pauses to confirm echoes.
+  if (wallState == WALL_RIGHT || wallState == WALL_OUTSIDE_LEFT) {
+    if (!wallSearchTracking) { wallSearchTracking = true; wallSearchStart = millis(); }
+    if (millis()-wallSearchStart >= wallSearchStuckTime) {
+      Serial.println(F("Recovery trigger: prolonged turn/search"));
+      return true;
+    }
+  } else wallSearchTracking = false;
+
+  // Compare available echoes, allowing a missing echo on either sensor.
+  bool frontValid = frontDistance > 0;
+  bool leftValid = leftDistance > 0;
+  bool nearby = (frontValid && frontDistance <= wallStuckFrontRange) || sideClose;
+  if (!wallMotionCommanded || !nearby) {
+    wallStuckTracking = false;
+    return false;
   }
-  float v = sorted[count/2];
-  return v >= 10000.0f ? -1 : v;
-}
-
-void wallResetProgress() {
-  wallFollowTracking = false;
-  wallFollowSamples = wallRecurringSamples = 0;
-}
-
-void wallResetSamples() {
-  wallSampleCount = wallSampleIndex = 0;
-  wallLostCount = wallFoundCount = 0;
-  wallLeftPresent = false;
-  wallLastPresentLeft = -1;
-  wallResetProgress();
-}
-
-void wallConditionReadings() {
-  wallFrontSamples[wallSampleIndex] = wallRawFront;
-  wallLeftSamples[wallSampleIndex] = wallRawLeft;
-  wallSampleIndex = (wallSampleIndex + 1) % wallMedianSize;
-  if (wallSampleCount < wallMedianSize) ++wallSampleCount;
-  frontDistance = wallMedian(wallFrontSamples, wallSampleCount);
-  float side = wallMedian(wallLeftSamples, wallSampleCount);
-  bool seen = side >= 0 && side <= maxWallFollowDistance;
-  if (seen) {
-    wallLastPresentLeft = side;
-    wallLostCount = 0;
-    if (wallFoundCount < requiredReacquireReadings) ++wallFoundCount;
-    if (wallFoundCount >= requiredReacquireReadings) wallLeftPresent = true;
-  } else {
-    wallFoundCount = 0;
-    if (wallLostCount < requiredLostWallReadings) ++wallLostCount;
-    if (wallLostCount >= requiredLostWallReadings) wallLeftPresent = false;
+  bool changed = (frontValid != (wallStuckFront > 0)) ||
+                 (leftValid != (wallStuckLeft > 0)) ||
+                 (frontValid && abs(frontDistance-wallStuckFront)>wallStuckTolerance) ||
+                 (leftValid && abs(leftDistance-wallStuckLeft)>wallStuckTolerance);
+  if (!wallStuckTracking || changed) {
+    wallStuckTracking = true;
+    wallStuckStart = millis();
+    wallStuckFront = frontDistance;
+    wallStuckLeft = leftDistance;
   }
-  leftDistance = wallLeftPresent ? wallLastPresentLeft : -1;
+  return millis()-wallStuckStart >= wallStuckTime;
 }
 
-void initializeWallFollowing() {
+// ==========================================
+// TOURNAMENT MAZE EXIT DETECTION
+// ==========================================
+// Exit tape is mandatory. Never transition on open sonar readings alone.
+extern bool leftOnLine, centerOnLine, rightOnLine;
+const float mazeExitFrontDistance = 50.0;
+const unsigned long mazeExitMinimumStageTime = 5000;
+const unsigned long mazeEntranceTapeClearTime = 1500;
+const unsigned long mazeExitConfirmationTime = 50;
+const unsigned long mazeExitIRInterval = 10;
+const unsigned long mazeExitCrossClearTime = 100;
+const unsigned long mazeExitCrossTimeout = 2000;
+// Extra forward travel after the tape has been cleared.
+const unsigned long mazeExitEntryAdvanceTime = 400;
+const unsigned long mazeExitFrontMaxAge = 350;
+const int mazeExitMinimumTapeReadings = 3;
+const int mazeExitCrossSpeed = 80;
+const bool mazeExitAllowNoEcho = true;
+bool mazeWallSeen = false, mazeExitArmed = false;
+bool mazeExitPending = false, mazeExitReady = false;
+bool mazeDarkTracking = false, mazeCrossing = false;
+bool mazeCrossDark = false, mazeFrontFresh = false;
+unsigned long mazeStageStart, mazeDarkStart, mazeExitStart;
+unsigned long mazeLastIR, mazeLastFront, mazeCrossStart, mazeCrossDarkStart;
+int mazeTapeReadings = 0;
+
+void resetMazeExitWindow() {
+  mazeExitPending = false;
+  mazeTapeReadings = 0;
+  mazeCrossing = false;
+  mazeCrossDark = false;
+}
+
+bool mazeExitOpenReading(float distance, float threshold) {
+  return distance >= threshold || (mazeExitAllowNoEcho && distance < 0);
+}
+
+// Fresh sonar evidence is recorded only after a normal navigation cycle.
+void updateMazeExit(bool wasTurningOrReversing) {
+  if (wallRawLeft > 0 &&
+      wallRawLeft <= maxWallFollowDistance) mazeWallSeen = true;
+  mazeLastFront = millis();
+  mazeFrontFresh = !wasTurningOrReversing && !wallTurningRight &&
+      !wallReversing && mazeExitOpenReading(wallRawFront, mazeExitFrontDistance) &&
+      mazeExitOpenReading(frontDistance, mazeExitFrontDistance);
+}
+
+// Poll IR independently of the slower sonar cycle, including its inter-ping gap.
+// Return true when exit confirmation/crossing owns the motors.
+bool serviceMazeExit() {
+  if (mazeExitReady) return true;
+  unsigned long now = millis();
+  if (now - mazeLastIR < mazeExitIRInterval) return mazeExitPending || mazeCrossing;
+  mazeLastIR = now;
+  readIRSensors();
+  bool tape = leftOnLine || centerOnLine || rightOnLine;
+  if (!mazeExitArmed) {
+    if (tape) mazeDarkTracking = false;
+    else if (!mazeDarkTracking) { mazeDarkTracking = true; mazeDarkStart = now; }
+    if (mazeWallSeen && mazeDarkTracking && !wallTurningRight && !wallReversing &&
+        now - mazeStageStart >= mazeExitMinimumStageTime &&
+        now - mazeDarkStart >= mazeEntranceTapeClearTime) {
+      mazeExitArmed = true;
+      Serial.println(F("Maze exit detection armed"));
+    }
+    return false;
+  }
+  if (wallTurningRight || wallReversing) { resetMazeExitWindow(); return false; }
+  if (mazeCrossing) {
+    // Refresh front sonar while crossing; abort on a nearby obstacle.
+    if (now - mazeLastFront >= 70) {
+      float d = measureDistance(frontTrigPin, frontEchoPin);
+      mazeLastFront = millis();
+      // During entry, stop advancing if a nearby obstacle appears.
+      if (!(d >= 20.0f || (mazeExitAllowNoEcho && d < 0))) {
+        setMotors(0, 0); resetMazeExitWindow(); mazeFrontFresh = false; return false;
+      }
+    }
+    if (!tape) {
+      if (!mazeCrossDark) {
+        mazeCrossDark = true; mazeCrossDarkStart = now;
+        Serial.println(F("Exit tape cleared: advancing into arena"));
+      }
+      if (now - mazeCrossDarkStart >= mazeExitCrossClearTime + mazeExitEntryAdvanceTime) {
+        setMotors(0, 0); mazeExitReady = true;
+        Serial.println(F("Maze exit confirmed")); return true;
+      }
+    } else mazeCrossDark = false;
+    if (now - mazeCrossStart >= mazeExitCrossTimeout) {
+      setMotors(0, 0); resetMazeExitWindow(); mazeFrontFresh = false;
+      Serial.println(F("Exit crossing timeout: resuming wall following")); return false;
+    }
+    setMotors(mazeExitCrossSpeed, mazeExitCrossSpeed); return true;
+  }
+  if (!tape || !mazeFrontFresh || now - mazeLastFront > mazeExitFrontMaxAge) {
+    resetMazeExitWindow(); return false;
+  }
+  if (!mazeExitPending) {
+    mazeExitPending = true; mazeExitStart = now; mazeTapeReadings = 0;
+    Serial.println(F("Possible maze exit: confirming tape"));
+  }
   setMotors(0, 0);
-  wallTurningRight = false;
-  wallReversing = false;
-  wallTurnStart = wallReverseStart = 0;
-  wallResetSamples();
-  wallResetSteering();
+  ++mazeTapeReadings;
+  if (now - mazeExitStart >= mazeExitConfirmationTime &&
+      mazeTapeReadings >= mazeExitMinimumTapeReadings) {
+    // Verify the front again while stationary before crossing.
+    float d = measureDistance(frontTrigPin, frontEchoPin);
+    mazeLastFront = millis();
+    if (!mazeExitOpenReading(d, mazeExitFrontDistance)) {
+      resetMazeExitWindow(); mazeFrontFresh = false; return false;
+    }
+    mazeCrossing = true; mazeExitPending = false; mazeCrossDark = false;
+    mazeCrossStart = millis();
+    setMotors(mazeExitCrossSpeed, mazeExitCrossSpeed);
+    Serial.println(F("Exit tape confirmed: crossing"));
+  }
+  return true;
+}
+
+bool mazeExitConfirmed() { return mazeExitReady; }
+
+void wallSetState(WallLabState state) {
+  wallState = state;
+  wallRecoveryProgressTracking = false;
+  wallTurningRight = state == WALL_RIGHT;
+  wallReversing = state == WALL_REVERSE || state == WALL_RECOVERY_RIGHT ||
+                  state == WALL_RECOVERY_SETTLE;
+  wallStuckTracking = false;
+  wallMotionCommanded = false;
+  wallStateStart = millis();
+  wallBlockedCount = wallClearCount = wallFoundCount = 0;
+  wallLostPending = false;
+  mazeFrontFresh = false;
+  resetMazeExitWindow();
+}
+void initializeWallFollowing() {
+  wallCloseTracking = wallSearchTracking = false;
+  wallNextRecoveryTurn = wallActiveRecoveryTurn = wallRecoveryTurnTime;
+  wallRecoveryProgressTracking = false;
+  mazeWallSeen = false;
+  mazeExitArmed = mazeExitReady = mazeDarkTracking = mazeFrontFresh = false;
+  mazeLastIR = millis() - mazeExitIRInterval;
+  wallSetState(WALL_FOLLOW);
+  setMotors(0,0);
+  // Check clearance while stationary. Reverse in short bursts only if needed.
+  // Limit total reverse motion because there is no rear sensor.
+  delay(wallEntranceSettleTime);
+  float entranceFront = measureDistance(frontTrigPin, frontEchoPin);
+  unsigned long reverseMotion = 0;
+  while (entranceFront > 0 && entranceFront < wallEntranceClearance &&
+         reverseMotion < wallEntranceReverseLimit) {
+    Serial.print(F("Entrance: backing up, front cm: "));
+    Serial.println(entranceFront);
+    setMotors(-wallEntranceReverseSpeed, -wallEntranceReverseSpeed);
+    delay(wallEntranceReverseStep);
+    reverseMotion += wallEntranceReverseStep;
+    setMotors(0,0);
+    delay(wallEntranceSettleTime);
+    entranceFront = measureDistance(frontTrigPin, frontEchoPin);
+  }
+  // If clearance cannot be confirmed, skip the blind timed turn.
+  // Normal navigation will reassess the front and handle recovery.
+  bool entranceClear = entranceFront >= wallEntranceClearance;
+  if (!entranceClear) Serial.println(F("Entrance clearance unconfirmed: using reactive navigation"));
+  else Serial.println(F("Entrance clearance confirmed"));
+  // Preserve the existing one-time entrance turn when clearance is confirmed.
+  if (entranceClear && wallEntranceTurnTime > 0) {
+    setMotors(wallEntranceTurnSpeed, -wallEntranceTurnSpeed);
+    delay(wallEntranceTurnTime);
+    setMotors(0,0);
+    delay(wallEntranceSettleTime);
+  }
+  mazeStageStart = millis();
   lastSensorTime = millis() - wallSensorInterval;
 }
-
-bool leftWallMissing() {
-  return !wallLeftPresent;
-}
-
-// Reduce forward PWM as a valid front reading approaches the turn threshold.
-int wallForwardSpeed() {
-  float distance = frontDistance;
-  if (wallRawFront >= 0 && (distance < 0 || wallRawFront < distance)) distance = wallRawFront;
-  if (distance < 0 || distance >= frontSlowDistance) return wallBaseSpeed;
-  float fraction = constrain((distance - frontStopDistance) /
-      (frontSlowDistance - frontStopDistance), 0.0f, 1.0f);
-  return (int)(wallMinForwardSpeed +
-      fraction * (wallBaseSpeed - wallMinForwardSpeed));
-}
-
-void wallSteer(int speed) {
-  // No left wall: drive straight, rather than searching by turning left.
-  if (leftWallMissing()) {
-    wallResetSteering();
-    setMotors(speed, speed);
-    return;
-  }
-  if (wallFilteredLeft < 0) wallFilteredLeft = leftDistance;
-  else wallFilteredLeft = 0.55f * wallFilteredLeft + 0.45f * leftDistance;
-
-  float error = wallFilteredLeft - targetWallDistance;
-  if (error > distanceTolerance) error -= distanceTolerance;
-  else if (error < -distanceTolerance) error += distanceTolerance;
-  else error = 0;
-
-  float desired = constrain(Kp * error, -(float)maxCorrection,
-                            (float)maxCorrection);
-  // Smooth changes in steering between sensor readings.
-  wallCorrection += constrain(desired - wallCorrection, -8.0f, 8.0f);
-  // Raw close side reading takes priority over filtered steering.
-  if (leftDistance < wallCautionDistance) {
-    speed = min(speed, 85);
-    wallCorrection = -(float)maxCorrection;
-  }
-  int correction = (int)wallCorrection;
-  // Positive correction turns left; negative correction turns right.
-  setMotors(speed - correction, speed + correction);
-}
-
-// Start a single timed reverse. Sensor readings cannot restart its timer.
 void beginWallReverse() {
-  wallReversing = true;
-  wallTurningRight = false;
-  wallReverseStart = millis();
-  wallResetSamples();
-  wallResetSteering();
-  setMotors(-wallRecoverySpeed, -wallRecoverySpeed);
-  Serial.println("RECOVERY: reversing before retrying right turn");
+  wallCloseTracking = wallSearchTracking = false;
+  // Keep the next attempt stronger until normal navigation resumes.
+  wallActiveRecoveryTurn = wallNextRecoveryTurn;
+  wallNextRecoveryTurn += wallRecoveryTurnIncrement;
+  if (wallNextRecoveryTurn > wallRecoveryTurnMaximum)
+    wallNextRecoveryTurn = wallRecoveryTurnMaximum;
+  wallSetState(WALL_REVERSE);
+  setMotors(-wallReverseSpeed,-wallReverseSpeed);
+  Serial.println(F("Emergency reverse"));
+  Serial.print(F("Recovery right turn ms: "));
+  Serial.println(wallActiveRecoveryTurn);
 }
-
-// A recurring side distance while steering is evidence of a possible stall.
-// A close side wall can be sufficient even if the front echo alternates wildly.
-// Evaluate a whole time window instead of resetting on every isolated spike.
-bool wallFollowAppearsStuck() {
-  bool closeSide = !leftWallMissing() && leftDistance < wallCautionDistance;
-  bool steering = !leftWallMissing() && abs(wallCorrection) >= wallStallCorrection;
-  bool nearFront = frontDistance >= 0 && frontDistance < frontSlowDistance;
-  if (!wallFollowTracking) {
-    if (!(closeSide || steering || nearFront)) return false;
-    wallFollowTracking = true;
-    wallFollowStart = millis();
-    wallAnchorFront = frontDistance;
-    wallAnchorLeft = leftDistance;
-    wallFollowSamples = wallRecurringSamples = 0;
-  }
-  ++wallFollowSamples;
-  bool sameLeft = leftDistance >= 0 && wallAnchorLeft >= 0 &&
-      abs(leftDistance - wallAnchorLeft) <= wallLeftProgressTolerance;
-  bool sameFront = frontDistance >= 0 && wallAnchorFront >= 0 &&
-      abs(frontDistance - wallAnchorFront) <= wallFrontProgressTolerance;
-  // Use raw side recurrence as well: a median can temporarily switch echo modes.
-  bool sameRawLeft = wallRawLeft >= 0 && wallAnchorLeft >= 0 &&
-      abs(wallRawLeft - wallAnchorLeft) <= wallLeftProgressTolerance;
-  bool anchoredClose = wallAnchorLeft >= 0 && wallAnchorLeft < wallCautionDistance;
-  if ((anchoredClose && (sameLeft || sameRawLeft)) ||
-      ((steering || nearFront) && sameFront &&
-       (sameLeft || (wallAnchorLeft < 0 && leftWallMissing())))) {
-    ++wallRecurringSamples;
-  }
-  if (millis() - wallFollowStart < wallFollowStuckDuration) return false;
-  bool stuck = wallFollowSamples >= 4 &&
-      (float)wallRecurringSamples / wallFollowSamples >= wallRecurringFraction;
-  wallResetProgress();
-  return stuck;
+void beginWallRight() {
+  wallSetState(WALL_RIGHT);
+  wallDrive(wallTurnSpeed,-wallTurnSpeed);
+  Serial.println(F("Front wall: turning right"));
+}
+// Apply proportional steering immediately, including after a confirmed turn.
+void driveAlongWall() {
+  float error = leftDistance-targetWallDistance;
+  if (abs(error)<=distanceTolerance) error=0;
+  int correction=constrain((int)(Kp*error),-maxCorrection,maxCorrection);
+  int left = wallBaseSpeed-correction;
+  int right = wallBaseSpeed+correction;
+  if (left < wallMinimumDriveSpeed) left = wallMinimumDriveSpeed;
+  if (right < wallMinimumDriveSpeed) right = wallMinimumDriveSpeed;
+  wallDrive(left,right);
 }
 
 void updateWallNavigation() {
-  // Extremely close front wall: create clearance before attempting a pivot.
-  if ((wallRawFront >= 0 && wallRawFront <= frontEmergencyDistance) ||
-      (frontDistance >= 0 && frontDistance <= frontEmergencyDistance)) {
-    beginWallReverse();
+  bool leftPresent = leftDistance > 0 && leftDistance <= maxWallFollowDistance;
+  // Front obstacles override all normal steering and left searches.
+  if (frontDistance >= 0 && frontDistance <= frontEmergencyDistance) {
+    beginWallReverse(); return;
+  }
+  if (!wallTurningRight && frontDistance >= 0 && frontDistance <= frontStopDistance) {
+    wallLostPending = false;
+    // Pause on the first close reading; turn only if confirmed.
+    wallDrive(0,0);
+    if (++wallBlockedCount >= requiredFrontBlockedReadings) {
+      beginWallRight();
+    } else {
+      Serial.println(F("Possible front wall: confirming"));
+    }
     return;
   }
-
-  // Hysteresis: start at the stop threshold, finish at the clear threshold.
+  wallBlockedCount = 0;
   if (wallTurningRight) {
-    if ((frontDistance < 0 || frontDistance >= frontClearDistance) &&
-        (wallRawFront < 0 || wallRawFront >= frontClearDistance)) {
-      wallTurningRight = false;
-      wallResetSteering();
-      wallResetProgress();
+    if (frontDistance < 0 || frontDistance >= frontClearDistance) {
+      // Stop rotating on the first clear reading. Creep only with a valid
+      // clear echo; a missing echo alone does not justify forward creep.
+      if (++wallClearCount >= requiredClearReadings) {
+        wallSetState(WALL_FOLLOW);
+        Serial.println(F("Right turn complete"));
+        if (frontDistance >= frontClearDistance) {
+          if (leftPresent) driveAlongWall();
+          else wallDrive(wallMinimumDriveSpeed,wallMinimumDriveSpeed);
+        } else wallDrive(0,0);
+        return;
+      }
+      if (frontDistance >= frontClearDistance)
+        wallDrive(wallMinimumDriveSpeed,wallMinimumDriveSpeed);
+      else wallDrive(0,0);
+    } else {
+      wallClearCount = 0;
+      wallDrive(wallTurnSpeed,-wallTurnSpeed);
     }
-  } else if ((frontDistance >= 0 && frontDistance <= frontStopDistance) ||
-             (wallRawFront >= 0 && wallRawFront <= frontStopDistance)) {
-    wallTurningRight = true;
-    wallTurnStart = millis();
-    wallResetSteering();
-  }
-
-  if (wallTurningRight) {
-    wallResetProgress();
-    unsigned long elapsed = millis() - wallTurnStart;
-    // A failed turn is inferred from elapsed time, not measured wheel motion.
-    if (elapsed >= wallStuckTurnDuration) {
-      beginWallReverse();
-      return;
-    }
-    int speed = wallTurnSpeed;
-    if (elapsed >= 1000) speed = wallMaxTurnSpeed;
-    else if (elapsed >= 500) speed = wallMediumTurnSpeed;
-    setMotors(speed, -speed);
     return;
   }
-  wallSteer(wallForwardSpeed());
-  if (wallFollowAppearsStuck()) {
-    Serial.println("RECOVERY: possible stall during wall following");
-    beginWallReverse();
+  if (wallState == WALL_OUTSIDE_LEFT) {
+    if (leftPresent) {
+      // Stop curving left, but keep moving while confirming the side wall.
+      if (++wallFoundCount >= requiredReacquireReadings) {
+        wallSetState(WALL_FOLLOW);
+        Serial.println(F("Left wall reacquired"));
+        driveAlongWall();
+      } else if (frontDistance > frontStopDistance) {
+        wallDrive(wallMinimumDriveSpeed,wallMinimumDriveSpeed);
+      } else wallDrive(0,0);
+    } else {
+      wallFoundCount = 0;
+      wallDrive(outsideLeftSpeed,outsideRightSpeed);
+    }
+    return;
   }
+  if (!leftPresent) {
+    // Keep moving slowly until a fresh reading confirms the missing wall.
+    if (!wallLostPending) {
+      wallLostPending = true;
+      wallLostStart = millis();
+    }
+    if (millis()-wallLostStart >= wallLostConfirmationTime) {
+      wallSetState(WALL_OUTSIDE_LEFT);
+      wallDrive(outsideLeftSpeed,outsideRightSpeed);
+      Serial.println(F("Left wall lost: curving left"));
+    } else {
+      wallDrive(wallMinimumDriveSpeed,wallMinimumDriveSpeed);
+    }
+    return;
+  }
+  wallLostPending = false;
+  driveAlongWall();
 }
-
-void printWallSensorReadings() {
-  Serial.print("Raw F/L: "); Serial.print(wallRawFront);
-  Serial.print(" / "); Serial.print(wallRawLeft);
-  Serial.print(" | Front: "); Serial.print(frontDistance);
-  Serial.print(" | Left: "); Serial.print(leftDistance);
-  Serial.print(" | State: ");
-  if (wallReversing) Serial.println("REVERSE");
-  else if (wallTurningRight) Serial.println("TURN_RIGHT");
-  else if (leftWallMissing()) Serial.println("STRAIGHT_NO_LEFT_WALL");
-  else Serial.println("FOLLOW_WALL");
-}
-
 void runWallFollowingCycle() {
-  // Service the reverse timer every loop, independently of sonar delays.
-  if (wallReversing) {
-    if (millis() - wallReverseStart < wallReverseDuration) return;
-    setMotors(0, 0);
-    wallReversing = false;
-    // Reassess with fresh readings before retrying the right turn.
-    wallTurningRight = true;
-    wallTurnStart = millis();
-    lastSensorTime = millis() - wallSensorInterval;
+  // Recovery owns the motors; exit detection cannot interrupt it.
+  if (wallState == WALL_REVERSE) {
+    if (millis()-wallStateStart < wallReverseDuration) return;
+    setMotors(0,0);
+    wallSetState(WALL_RECOVERY_RIGHT);
+    setMotors(wallRecoveryTurnSpeed,-wallRecoveryTurnSpeed);
+    Serial.println(F("Recovery: brief right rotation"));
+    return;
   }
-  if (millis() - lastSensorTime >= wallSensorInterval) {
-    wallRawFront = measureDistance(frontTrigPin, frontEchoPin);
-    delay(wallSonarGap);
-    wallRawLeft = measureDistance(leftTrigPin, leftEchoPin);
-    wallConditionReadings();
+  if (wallState == WALL_RECOVERY_RIGHT) {
+    if (millis()-wallStateStart < wallActiveRecoveryTurn) return;
+    setMotors(0,0);
+    wallSetState(WALL_RECOVERY_SETTLE);
+    return;
+  }
+  if (wallState == WALL_RECOVERY_SETTLE) {
+    if (millis()-wallStateStart < wallRecoverySettleTime) return;
+    wallSetState(WALL_FOLLOW);
+    lastSensorTime=millis()-wallSensorInterval;
+    Serial.println(F("Recovery complete: reassessing walls"));
+  }
+  if (serviceMazeExit()) { wallLostPending=false; wallStuckTracking=false; wallMotionCommanded=false; wallRecoveryProgressTracking=false; wallCloseTracking=false; wallSearchTracking=false; return; }
+  // While confirming a lost wall, schedule a fresh full sonar cycle sooner.
+  // Keep the inter-sonar gap and front-obstacle priority unchanged.
+  unsigned long sampleInterval = wallSensorInterval;
+  if (wallLostPending && wallLostConfirmationTime < sampleInterval)
+    sampleInterval = wallLostConfirmationTime;
+  if (millis()-lastSensorTime < sampleInterval) return;
+  bool wasTurningOrReversing=wallTurningRight||wallReversing;
+  wallRawFront=measureDistance(frontTrigPin,frontEchoPin);
+  if (!mazeExitOpenReading(wallRawFront, mazeExitFrontDistance)) mazeFrontFresh=false;
+  unsigned long gap=millis();
+  while (millis()-gap<wallSonarGap) {
+    if (serviceMazeExit()) { wallLostPending=false; wallStuckTracking=false; wallMotionCommanded=false; wallRecoveryProgressTracking=false; wallCloseTracking=false; wallSearchTracking=false; return; }
+    delay(1);
+  }
+  wallRawLeft=measureDistance(leftTrigPin,leftEchoPin);
+  frontDistance=wallRawFront; leftDistance=wallRawLeft;
+  // Check exit before a missing side wall initiates an outside turn.
+  updateMazeExit(wasTurningOrReversing);
+  if (serviceMazeExit()) { wallLostPending=false; wallStuckTracking=false; wallMotionCommanded=false; wallRecoveryProgressTracking=false; wallCloseTracking=false; wallSearchTracking=false; return; }
+  if (wallStuckDetected()) {
+    Serial.println(F("Stuck: initiating recovery"));
+    beginWallReverse();
+  } else {
     updateWallNavigation();
-    printWallSensorReadings();
-    lastSensorTime = millis();
   }
+  if (wallTurningRight||wallReversing) mazeFrontFresh=false;
+  Serial.print(F("Front: ")); Serial.print(frontDistance);
+  Serial.print(F(" | Left: ")); Serial.print(leftDistance);
+  Serial.print(F(" | State: "));
+  switch(wallState) {
+    case WALL_FOLLOW: Serial.println(F("FOLLOW_WALL")); break;
+    case WALL_RIGHT: Serial.println(F("TURN_RIGHT")); break;
+    case WALL_OUTSIDE_LEFT: Serial.println(F("TURN_LEFT_OUTSIDE")); break;
+    case WALL_REVERSE: Serial.println(F("REVERSE")); break;
+    case WALL_RECOVERY_RIGHT: Serial.println(F("RECOVERY_RIGHT")); break;
+    case WALL_RECOVERY_SETTLE: Serial.println(F("RECOVERY_SETTLE")); break;
+  }
+  lastSensorTime=millis();
 }
